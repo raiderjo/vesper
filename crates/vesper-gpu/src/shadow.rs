@@ -7779,41 +7779,77 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let (tick, map) = &mut *guard;
-    *tick += 1;
-    let now = *tick;
-    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
-        *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
+    if let Some(shadow) = exact_kept(address, len) {
+        return Some(shadow);
     }
-    if map.len() >= MANY {
-        // Held by the map alone (no list), its buffer by the copy alone (no
-        // slot shows it), and not asked for lately.
-        map.retain(|_, (shadow, used)| {
-            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
-        });
-    }
+    // Made outside the lock: making a buffer waits for the system to map it
+    // (`crate::host::mapped`), and the title's threads that record lists ask
+    // for these at once. Under the lock they stood in line for each other's
+    // buffers, a third of a frame's chain on some cards.
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = wrap_shadow(Shadow::new(buffer, data, gpu, address, len));
+    let (keep, lately, budget) = exact_limits();
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map) = &mut *guard;
+    *tick += 1;
+    let now = *tick;
+    if let Some((other, used)) = map.get_mut(&(address, len)) {
+        // Another thread made one meanwhile: that one, ours goes.
+        *used = now;
+        other.used.store(crate::host::moment(), Ordering::Relaxed);
+        return Some(other.clone());
+    }
+    if map.len() >= keep || (map.len() >= 256 && map.values().map(|(s, _)| s.len).sum::<u64>() > budget) {
+        // Held by the map alone (no list), its buffer by the copy alone (no
+        // slot shows it), and not asked for lately.
+        map.retain(|_, (shadow, used)| {
+            Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + lately > now
+        });
+    }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// The copy [`exact`] keeps for `(address, len)`, if it does.
+fn exact_kept(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map) = &mut *guard;
+    *tick += 1;
+    let now = *tick;
+    let (shadow, used) = map.get_mut(&(address, len))?;
+    *used = now;
+    shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+    Some(shadow.clone())
+}
+
+/// How many copies [`exact`] keeps before it looks for idle ones
+/// (`VESPER_EXACT_KEEP`, 4096; it was 256), the askings an idle one stays
+/// for (`VESPER_EXACT_LATELY`, 16384, some ten frames of askings; it was
+/// 512, a third of a frame, so most were made again every frame), and the
+/// bytes they may hold before idle ones go (`VESPER_EXACT_MB`, 512).
+fn exact_limits() -> (usize, u64, u64) {
+    static LIMITS: std::sync::OnceLock<(usize, u64, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let read = |name: &str, default: u64| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(default)
+        };
+        (
+            read("VESPER_EXACT_KEEP", 4096) as usize,
+            read("VESPER_EXACT_LATELY", 16384),
+            read("VESPER_EXACT_MB", 512) << 20,
+        )
+    })
 }
 
 /// Copies of single views' bytes made since the start.

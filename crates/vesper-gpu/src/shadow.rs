@@ -7834,10 +7834,11 @@ fn exact_kept(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 /// How many copies [`exact`] keeps before it looks for idle ones
-/// (`VESPER_EXACT_KEEP`, 4096; it was 256), the askings an idle one stays
-/// for (`VESPER_EXACT_LATELY`, 16384, some ten frames of askings; it was
-/// 512, a third of a frame, so most were made again every frame), and the
-/// bytes they may hold before idle ones go (`VESPER_EXACT_MB`, 512).
+/// (`VESPER_EXACT_KEEP`, 256), the askings an idle one stays for
+/// (`VESPER_EXACT_LATELY`, 512) and the bytes they may hold before idle ones
+/// go (`VESPER_EXACT_MB`, 512). Keeping them longer (4096, 16384) found no
+/// more of them again (the title's ring places them anew every frame) and
+/// made the looking for idle ones, under the lock, the wait instead.
 fn exact_limits() -> (usize, u64, u64) {
     static LIMITS: std::sync::OnceLock<(usize, u64, u64)> = std::sync::OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -7845,8 +7846,8 @@ fn exact_limits() -> (usize, u64, u64) {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0).unwrap_or(default)
         };
         (
-            read("VESPER_EXACT_KEEP", 4096) as usize,
-            read("VESPER_EXACT_LATELY", 16384),
+            read("VESPER_EXACT_KEEP", 256) as usize,
+            read("VESPER_EXACT_LATELY", 512),
             read("VESPER_EXACT_MB", 512) << 20,
         )
     })

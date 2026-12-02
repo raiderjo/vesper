@@ -285,9 +285,26 @@ fn buffers_wait(setting: Option<&str>) -> bool {
     setting.is_none_or(|v| v.trim() != "textures")
 }
 
+/// Whether new memory is made resident by its creation rather than made
+/// without residency and then with a `MakeResident` of its own
+/// (`VESPER_RESIDENT_AT_CREATE=1`). A resource or heap of the default kind
+/// is resident once it is made; what lists sent before it may trip over is
+/// its mapping, which [`mapped`] still waits for. `MakeResident` of one
+/// object at a time is a call into the system's paging that the title's
+/// threads stood in for a sixth of a millisecond each, some thousand times a
+/// second on some cards.
+fn resident_at_create() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_RESIDENT_AT_CREATE").is_some_and(|v| v == "1"))
+}
+
 /// [`not_resident`] for plain buffers.
 pub(crate) fn not_resident_buffer() -> D3D12_HEAP_FLAGS {
-    if wait_resident_buffers() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if wait_resident_buffers() && !resident_at_create() {
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
 }
 
 /// [`resident`] for plain buffers.
@@ -308,7 +325,11 @@ pub(crate) fn mapped_buffer(device: &ID3D12Device) -> windows::core::Result<()> 
 
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if wait_resident() && !resident_at_create() {
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -384,7 +405,25 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
         a.value += 1;
         a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
+        if wait_shared() {
+            // The copy is sent under the lock (in the order memory was
+            // made); the wait for it is not, so threads that make memory
+            // at once wait side by side instead of one after the other.
+            let (fence, value) = (a.fence.clone(), a.value);
+            drop(aside);
+            if fence.GetCompletedValue() < value {
+                thread_local! {
+                    // SAFETY: a plain auto-reset event, kept for the thread's life.
+                    static EVENT: windows::core::Result<HANDLE> = unsafe { CreateEventW(None, false, false, None) };
+                }
+                EVENT.with(|event| -> windows::core::Result<()> {
+                    let event = *event.as_ref().map_err(Clone::clone)?;
+                    fence.SetEventOnCompletion(value, event)?;
+                    WaitForSingleObject(event, INFINITE);
+                    Ok(())
+                })?;
+            }
+        } else if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
             WaitForSingleObject(a.event, INFINITE);
         }
@@ -404,12 +443,19 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     Ok(())
 }
 
+/// Whether [`mapped`] waits outside its lock (on by default;
+/// `VESPER_MAP_WAIT_SHARED=0`: one thread at a time, as before).
+fn wait_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VESPER_MAP_WAIT_SHARED").is_none_or(|v| v != "0"))
+}
+
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if !wait_resident() {
+    if !wait_resident() || resident_at_create() {
         return Ok(());
     }
     let started = std::time::Instant::now();

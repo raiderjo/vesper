@@ -787,7 +787,11 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let force_wave64 = keep_native_wave64(c);
+    // Only where the host runs waves of 64: a host of 32-lane waves (NVIDIA)
+    // refuses a pipeline that declares `WaveSize(64)` ("invalid parameter"),
+    // and its draws were dropped; there the program takes the 32-lane path
+    // every other console wave64 program takes.
+    let force_wave64 = keep_native_wave64(c) && lower::host_max_wave() != 32;
     let emit_prog = |c: &Container,
                      native: &NativeProgram,
                      p: &ir::Program,
@@ -915,6 +919,18 @@ pub fn emit(
             if !local_on || exact_only {
                 continue;
             }
+            // The program as it is first: each host wave on its own needs no
+            // lane to reach code it would leave early, so its early-outs and
+            // skips can stay. The forms without them run the whole body in
+            // every lane (a skinning pass at 8.8 ms a frame on a 32-lane card,
+            // most of its lanes past their end).
+            if idiom(p, st) == exact {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
+            }
             for (name, f) in &forms {
                 if let Some((p, st, io, res)) = f
                     && idiom(p, st) == exact
@@ -924,13 +940,6 @@ pub fn emit(
                     if done(&local) {
                         return local.map(|(shader, _)| shader);
                     }
-                }
-            }
-            if idiom(p, st) == exact {
-                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-                report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
-                if done(&local) {
-                    return local.map(|(shader, _)| shader);
                 }
             }
         }

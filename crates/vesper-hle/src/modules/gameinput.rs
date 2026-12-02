@@ -579,6 +579,7 @@ mod script {
                     if !self.finish_logged && ms > 3000 {
                         self.finish_logged = true;
                         tracing::info!(duration_ms = ms, "input replay finished");
+                        exit_after_replay();
                     }
                     return PadState::default();
                 }
@@ -589,6 +590,7 @@ mod script {
                     if !self.finish_logged {
                         self.finish_logged = true;
                         tracing::info!(duration_ms = ms, "input replay finished");
+                        exit_after_replay();
                     }
                     return PadState::default();
                 }
@@ -622,6 +624,15 @@ mod script {
             } else {
                 PadState::default()
             }
+        }
+    }
+
+    /// `VESPER_INPUT_PLAY_EXIT=1`: end the run once the replay is done, so an
+    /// unattended measurement stops by itself.
+    fn exit_after_replay() {
+        if std::env::var_os("VESPER_INPUT_PLAY_EXIT").is_some_and(|v| v == "1") {
+            tracing::info!("ending the run after the replay (VESPER_INPUT_PLAY_EXIT)");
+            std::process::exit(0);
         }
     }
 

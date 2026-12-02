@@ -11,6 +11,7 @@ mod inspect;
 mod replay;
 mod run;
 mod shader;
+mod switch_file;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -216,7 +217,12 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    // Before logging and every other thread: switches from `vesper-switches.txt`.
+    let switches = switch_file::apply();
     vesper_core::logging::init("info");
+    if let Some((file, set)) = &switches {
+        tracing::info!(file = %file.display(), count = set.len(), names = ?set, "switches read from file");
+    }
     // The audio recorder `run` starts for `VESPER_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if vesper_hle::modules::audio::capture::child() {

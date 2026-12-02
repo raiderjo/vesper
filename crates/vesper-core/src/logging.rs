@@ -3,7 +3,8 @@
 //! Filter with `VESPER_LOG` (falls back to `RUST_LOG`), e.g.
 //! `VESPER_LOG=vesper_loader=trace,info`. Debug and trace output exist
 //! only in builds with the `diagnostics` feature; a plain release build
-//! logs info and above whatever the filter asks for.
+//! logs info and above whatever the filter asks for. `VESPER_LOG_FILE`
+//! names a file that gets the whole log as well.
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -23,6 +24,16 @@ pub fn init(default_level: &str) {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level));
+    // `VESPER_LOG_FILE`: the whole log also goes to this file (front ends
+    // often keep only the last lines of what a run printed).
+    let file = std::env::var_os("VESPER_LOG_FILE")
+        .and_then(|path| std::fs::File::create(path).ok())
+        .map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+        });
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -31,5 +42,6 @@ pub fn init(default_level: &str) {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file)
         .try_init();
 }

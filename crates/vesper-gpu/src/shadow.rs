@@ -7793,7 +7793,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // for these at once. Under the lock they stood in line for each other's
     // buffers, a third of a frame's chain on some cards.
     let size = len.next_multiple_of(256);
-    let (buffer, data) = match pooled(size) {
+    let (buffer, data) = match view_pooled(size) {
         Some(made) => made,
         None => host()?.shared_buffer(size)?,
     };
@@ -7819,12 +7819,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         map.retain(|_, (shadow, used)| {
             let kept =
                 Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + lately > now;
-            if !kept && pool_on() {
+            if !kept && view_pool_on() {
                 freed.push((shadow.len.next_multiple_of(256), shadow.buffer.clone(), shadow.data as usize));
             }
             kept
         });
-        give_back(freed);
+        view_give_back(freed);
     }
     map.insert((address, len), (shadow.clone(), now));
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -7838,52 +7838,52 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// new buffer is a call into the driver and the system's paging each time.
 /// A buffer comes here only when no list and no slot holds its copy, as it
 /// would otherwise have been released.
-static POOL: Mutex<Option<std::collections::HashMap<u64, Vec<Pooled>>>> = Mutex::new(None);
+static VIEW_POOL: Mutex<Option<std::collections::HashMap<u64, Vec<ViewPooled>>>> = Mutex::new(None);
 
-/// A buffer in [`POOL`] and where it is mapped.
-struct Pooled(ID3D12Resource, usize);
+/// A buffer in [`VIEW_POOL`] and where it is mapped.
+struct ViewPooled(ID3D12Resource, usize);
 // SAFETY: D3D12 resources are free-threaded; the pool's lock keeps the rest.
-unsafe impl Send for Pooled {}
+unsafe impl Send for ViewPooled {}
 
 /// Buffers kept per size, and in all.
-const POOL_EACH: usize = 128;
-const POOL_ALL: usize = 2048;
+const VIEW_POOL_EACH: usize = 128;
+const VIEW_POOL_ALL: usize = 2048;
 
-fn pool_on() -> bool {
+fn view_pool_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VESPER_VIEW_POOL").is_none_or(|v| v != "0"))
 }
 
 /// A kept buffer of `size` bytes and where it is mapped, if there is one.
-fn pooled(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if !pool_on() {
+fn view_pooled(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !view_pool_on() {
         return None;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Pooled(buffer, data) = pool.as_mut()?.get_mut(&size)?.pop()?;
-    POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let mut pool = VIEW_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let ViewPooled(buffer, data) = pool.as_mut()?.get_mut(&size)?.pop()?;
+    VIEW_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
     Some((buffer, data as *mut u8))
 }
 
-/// Keeps `freed` (size, buffer, where it is mapped) for [`pooled`].
-fn give_back(freed: Vec<(u64, ID3D12Resource, usize)>) {
+/// Keeps `freed` (size, buffer, where it is mapped) for [`view_pooled`].
+fn view_give_back(freed: Vec<(u64, ID3D12Resource, usize)>) {
     if freed.is_empty() {
         return;
     }
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = VIEW_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = pool.get_or_insert_with(Default::default);
     let mut all: usize = pool.values().map(Vec::len).sum();
     for (size, buffer, data) in freed {
         let each = pool.entry(size).or_default();
-        if each.len() < POOL_EACH && all < POOL_ALL {
-            each.push(Pooled(buffer, data));
+        if each.len() < VIEW_POOL_EACH && all < VIEW_POOL_ALL {
+            each.push(ViewPooled(buffer, data));
             all += 1;
         }
     }
 }
 
-/// Since the start: buffers taken from [`POOL`].
-static POOL_STATS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+/// Since the start: buffers taken from [`VIEW_POOL`].
+static VIEW_POOL_STATS: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
 /// The copy [`exact`] keeps for `(address, len)`, if it does.
 fn exact_kept(address: u64, len: u64) -> Option<Arc<Shadow>> {
@@ -7934,7 +7934,7 @@ pub(crate) fn exact_line(frames: f64) {
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame, {kept} kept; {} buffers of them reused since the start (VESPER_VIEW_POOL)",
         asked as f64 / frames,
         made as f64 / frames,
-        POOL_STATS[0].load(Ordering::Relaxed)
+        VIEW_POOL_STATS[0].load(Ordering::Relaxed)
     );
 }
 
